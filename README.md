@@ -49,8 +49,10 @@ Environment variables, read at every call (put them in the `env` block of your s
 | `CHECKPOINT_MODEL` | `haiku` | the reader's model |
 | `CHECKPOINT_EFFORT` | `high` | the reader's effort; lower answers sooner |
 | `CHECKPOINT_BRIEF` | `brief.md` beside the scripts | your own instructions for the reader |
+| `CHECKPOINT_KINDS` | `method,unverified,overreach,shortcut,lead` | the note kinds your brief defines (comma-separated) |
 | `CHECKPOINT_STATE` | `state/` beside the scripts | per-session state and logs |
-| `CHECKPOINT_KEEP_DAYS` | `30` | state older than this is deleted |
+| `CHECKPOINT_KEEP_DAYS` | `30` | a session's state is cleared once its newest file is this old (checked once a day; `0` keeps everything) |
+| `CHECKPOINT_PRUNE_CMD` | unset | a command given the old files as arguments, to move them to a trash or quarantine folder instead of deleting them |
 | `CHECKPOINT_OFF` | unset | set it to switch the hook off (the reader sets it for its own session) |
 
 ## How it works
@@ -58,13 +60,19 @@ Environment variables, read at every call (put them in the `env` block of your s
 - `checkpoint.py` runs after every tool call. It counts the main conversation's tool calls in the session transcript
   (incrementally, from where it last stopped), launches the reader every `CHECKPOINT_CADENCE` calls, and hands over the
   first note of any finished checkpoint as `additionalContext`. Subagents' calls are ignored.
-- `checkpoint_reader.py` builds a packet from the transcript: the session's first message (its task), one line per
-  earlier step, the steps since the last checkpoint in full (long inputs and outputs trimmed), and the notes it sent
-  before. It runs `claude -p --safe-mode --tools ""` with `brief.md` as the system prompt and a JSON schema for up to
+- `checkpoint_reader.py` builds a packet from the transcript: your first message (the task), one line per earlier step,
+  your later messages (marked `[user message]`, so a correction or change of plan is not mistaken for a problem), the
+  steps since the last checkpoint in full (long inputs and outputs trimmed), and its earlier notes, each marked
+  DELIVERED or NOT DELIVERED. Only delivered notes count toward its limit of two notes about any one thing. It runs `claude -p --safe-mode --tools ""` with `brief.md` as the system prompt and a JSON schema for up to
   three notes, from an empty folder, so it loads no CLAUDE.md, plugins, hooks or MCP servers and can only read.
 - `brief.md` says what to look for (five kinds: method, unverified, overreach, shortcut, lead) and how to say it:
   silence by default, questions not assertions, at most 50 words, no outside knowledge, and at most two notes about
-  any one thing per session. Only the first note of a checkpoint is delivered; the rest are logged.
+  any one thing per session. Only the first note of a checkpoint is delivered; the rest are logged, and the reader
+  may send one of them first at a later checkpoint if it still applies.
+- Safe under parallel tool calls: each session's state is read and written under a lock and replaced by rename, so two
+  simultaneous calls never launch two readers or read a half-written file. A session that has no transcript (a
+  headless run with session persistence off) is skipped after three calls, with one line in its log. A session the hook
+  first sees late (resumed, or its state lost) gets only its last two checkpoints' worth of steps in full.
 
 Each run's full result (including Claude Code's own cost figure) and a per-session log are in the state folder.
 
@@ -76,7 +84,7 @@ your own Claude account, as your session already does. Nothing goes anywhere els
 ## Tests
 
 ```sh
-python3 test_checkpoint.py     # 13 checks, no model calls (the reader runs in a dry mode)
+python3 test_checkpoint.py     # 30 checks, no model calls (the reader runs in a dry mode)
 ```
 
 MIT licence. Not affiliated with Anthropic.
