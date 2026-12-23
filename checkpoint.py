@@ -2,15 +2,23 @@
 """claude-checkpoint-reader: a second pair of eyes on long Claude Code sessions.
 
 A PostToolUse hook. Every CHECKPOINT_CADENCE main-conversation tool calls it launches a background reader
-(checkpoint_reader.py: Haiku at high effort through `claude -p`) that reads what the session has done so far and may
-send back one short question. The question is handed to the session as context at its next tool call. The session
+(checkpoint_reader.py, a model run through `claude -p`) that reads what the session has done so far and may send back
+one short question. The question is handed to the session as context at its next tool call. The session
 never waits for the reader.
 
+Two readers to choose from, by CHECKPOINT_READER or `checkpoint.py --reader NAME` in the hook's command (the variable wins):
+  haiku   Haiku 5.5 at high effort, every 10 calls (the default)
+  sonnet  Sonnet 5.6 at low effort, every 15 calls: fewer notes, more of them right, at several times the cost
+A choice only fills in settings you have not set yourself (READERS below).
+
 Settings, read from the environment at every call:
-  CHECKPOINT_CADENCE  tool calls between checkpoints (default 10)
+  CHECKPOINT_CADENCE  tool calls between checkpoints (default: the reader's, 10 or 15)
   CHECKPOINT_STATE    folder for per-session state (default: state/ beside this file)
   CHECKPOINT_OFF      set to anything to switch the hook off; the reader sets it for its own session, so it never
                       checks itself
+  CHECKPOINT_WIDEN    note kinds that widen the session's view, in priority order, comma-separated (e.g.
+                      circling,salience,depth). Set: each checkpoint hands over the best widening note AND the first
+                      other note (at most two). Unset: only the checkpoint's first note, as before.
 The reader's own settings are listed in checkpoint_reader.py.
 
 Parallel tool calls fire this hook at the same moment. Each session's state is therefore read and written under a
@@ -28,9 +36,45 @@ except ImportError:                                   # Windows: no lock, so par
 
 HOOKS = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("CHECKPOINT_STATE") or HOOKS / "state")
-CADENCE = int(os.environ.get("CHECKPOINT_CADENCE") or 10)
+# Models are pinned: an alias moves to a newer model without notice, and each reader was tested on this one.
+READERS = {
+    "haiku": {"CHECKPOINT_MODEL": "claude-haiku-5-5", "CHECKPOINT_EFFORT": "high", "CHECKPOINT_CADENCE": "10"},
+    # At low effort Sonnet skips a question it is not made to answer (LOOK), and its safeguards flag some harmless checks,
+    # which Claude Code can hand to another model (SETTINGS).
+    "sonnet": {"CHECKPOINT_MODEL": "claude-sonnet-5-6", "CHECKPOINT_EFFORT": "low", "CHECKPOINT_CADENCE": "15",
+               "CHECKPOINT_LOOK": "broken,moved_past", "CHECKPOINT_SETTINGS": '{"switchModelsOnFlag": true}'},
+}
+if __name__ == "__main__" and "--reader" in sys.argv[1:-1]:
+    os.environ.setdefault("CHECKPOINT_READER", sys.argv[sys.argv.index("--reader") + 1])   # the reader process inherits it
+READER = (os.environ.get("CHECKPOINT_READER") or "haiku").strip().lower()
+if READER not in READERS:
+    print(f"CHECKPOINT_READER={READER}: no such reader ({', '.join(READERS)}); using haiku", file=sys.stderr)
+    READER = "haiku"
+
+
+def setting(name):
+    """A setting from the environment, else the chosen reader's own value, else ""."""
+    return os.environ.get(name) or READERS[READER].get(name, "")
+
+
+CADENCE = int(setting("CHECKPOINT_CADENCE"))
 MISSING_LIMIT = 3          # calls with no transcript, and none counted yet, before the session is declined
 MSG = "Checkpoint note (automatic; a separate reader looked at your steps up to call #{cp}): {note}"
+WIDEN = [k.strip() for k in (os.environ.get("CHECKPOINT_WIDEN") or "").split(",") if k.strip()]
+
+
+def pick(notes, widen=None):
+    """Indices of the notes to hand over: with widening kinds set, the best widening note (by their order) and the
+    first other note; unset, the first note only. The choice is made here, not by the reader, which did not keep to
+    an ordering written in its brief (2026-12-05 replay)."""
+    widen = WIDEN if widen is None else widen
+    if not notes:
+        return []
+    if not widen:
+        return [0]
+    w = sorted((i for i, n in enumerate(notes) if n.get("kind") in widen), key=lambda i: widen.index(notes[i]["kind"]))[:1]
+    c = [i for i, n in enumerate(notes) if n.get("kind") not in widen][:1]
+    return sorted(w + c)
 
 
 def count_calls(tpath, st):
@@ -85,7 +129,8 @@ def result_cps(sid):
 
 
 def deliver(sid, st):
-    """The first note of the earliest finished checkpoint not yet handed over, or None."""
+    """The picked notes (pick()) of the earliest finished checkpoint not yet handed over, or None. Which notes went is
+    recorded in st["sent"], so the next reader can mark each earlier note DELIVERED or NOT DELIVERED."""
     done = set(st["delivered"])
     for cp in sorted(c for c in st["launched"] if c not in done):
         f = STATE / f"{sid}.cp{cp:03d}.json"
@@ -95,10 +140,12 @@ def deliver(sid, st):
         st["delivered"].append(cp)
         notes = (r.get("structured_output") or {}).get("notes") or []
         if notes:
-            n0 = notes[0]
-            log(sid, event="deliver", cp=cp, kind=n0.get("kind"), calls=n0.get("calls"), note=n0.get("note"),
-                n_notes=len(notes), at_call=st.get("calls"), reader_s=r.get("_wall_s"))
-            return MSG.format(cp=cp, note=n0.get("note", ""))
+            idx = pick(notes)
+            st.setdefault("sent", {})[str(cp)] = idx
+            for i in idx:
+                log(sid, event="deliver", cp=cp, kind=notes[i].get("kind"), calls=notes[i].get("calls"),
+                    note=notes[i].get("note"), n_notes=len(notes), at_call=st.get("calls"), reader_s=r.get("_wall_s"))
+            return "\n\n".join(MSG.format(cp=cp, note=notes[i].get("note", "")) for i in idx)
         log(sid, event="silent", cp=cp, error=r.get("error") if r.get("is_error") else None, reader_s=r.get("_wall_s"))
     return None
 
@@ -144,7 +191,7 @@ def run(d):
             with open(STATE / "_reader.log", "a") as rl:
                 subprocess.Popen([sys.executable, str(HOOKS / "checkpoint_reader.py"), sid, tpath, str(n), str(prev)],
                                  stdout=rl, stderr=subprocess.STDOUT, start_new_session=True)
-            log(sid, event="launch", cp=n, prev=prev)
+            log(sid, event="launch", cp=n, prev=prev, model=setting("CHECKPOINT_MODEL"))
             st["launched"].append(n)
             st["last_cp"] = n
         save(sf, st)

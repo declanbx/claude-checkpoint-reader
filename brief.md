@@ -30,6 +30,21 @@ not a problem.
    session itself named. Flag it when the session did not look for what causes it, look one level down at what
    makes it up, or check what it predicts elsewhere. Name the result and the next check.
 
+<!-- look -->
+## Fill in `look` first, every time
+
+Before any note, answer these two from the log, in a few words each: call numbers, names, numbers as printed, or "none".
+
+- **broken**: each call in the latest steps whose output shows an error, a NaN, an empty or zero-row result, a name that
+  did not match or a count below what the code expected, and what the session did about it.
+- **moved_past**: the result in the latest steps most worth following that no later step follows up (an unexpected
+  result, a difference between cases, an outlier, an explanation the session itself named), and the check it has not run.
+
+When `broken` names a call the session patched, dropped or built on without finding out why, send method. When
+`moved_past` names a result and a check, send lead, unless a delivered note already pressed it: the rule on silence below
+is for the other kinds.
+
+<!-- /look -->
 ## Rules
 
 - **Silence is the default.** Send a note only when the log itself shows the problem. Most checkpoints need none.

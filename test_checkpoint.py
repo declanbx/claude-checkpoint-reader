@@ -18,6 +18,11 @@
 14. A transcript with undecodable bytes still gives a packet.
 15. Old sessions' state goes to CHECKPOINT_PRUNE_CMD, whole; a live session's state is left alone.
 16. No per-session reader log and no temporary files are left behind.
+17. A tool result that is an image reaches the packet as "[image returned]", not as nothing.
+18. "Given:" and "Find:" lines (the session's own text, and a .md file the first message names) head every packet.
+19. With CHECKPOINT_WIDEN set, a checkpoint hands over its best widening note and its first other note, both once,
+    and the next packet marks exactly those two DELIVERED; unset, only the first note goes (checks 5 and 9).
+20. CHECKPOINT_RUN_CHARS keeps a long Bash result whole in the packet; the default still cuts it at 3,000.
 
 Run: python3 test_checkpoint.py   (state goes to a temporary folder, never to your real one)
 """
@@ -224,6 +229,127 @@ with tempfile.TemporaryDirectory() as td:
     p = subprocess.run([sys.executable, "-c", "import checkpoint_reader as r; r.prune()"], cwd=HERE, capture_output=True,
                        text=True, env={**os.environ, **base_env, "CHECKPOINT_PRUNE_CMD": f"{sys.executable} {mover}"})
     check("pruning runs at most once a day", len(moved.read_text().split()) == 4)
+
+    # an image result, declared Given/Find lines in the session's text, and a handoff file the first message names
+    (td / "notes").mkdir(exist_ok=True)
+    (td / "notes" / "HANDOFF.md").write_text("# Handoff\nGiven: the hold of programme P in sub-state S (picked on P)\nFind: what differs upstream\n")
+    t6 = td / "declared.jsonl"; transcript(t6, 9, user="Read notes/HANDOFF.md and continue.")
+    with open(t6, "a") as f:
+        f.write(json.dumps({"type": "assistant", "cwd": str(td), "message": {"content": [
+            {"type": "text", "text": "Plan.\n- Given: none beyond the handoff\nFind: a regulator that differs before treatment"},
+            {"type": "tool_use", "id": "img1", "name": "Read", "input": {"file_path": "fig.png"}}]}}) + "\n")
+        f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "img1",
+            "content": [{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]}]}}) + "\n")
+    with open(t6) as f:
+        lines = f.read().splitlines()
+    lines[0] = json.dumps({"type": "user", "cwd": str(td), "message": {"content": "Read notes/HANDOFF.md and continue."}})
+    t6.write_text("\n".join(lines) + "\n")
+    pk6 = td / "declared_packet.txt"
+    p = subprocess.run([sys.executable, str(HERE / "checkpoint_reader.py"), "DECLSESS", str(t6), "10", "0"],
+                       capture_output=True, text=True, env={**os.environ, **base_env, "CHECKPOINT_DRY": str(pk6)})
+    pk6t = pk6.read_text() if pk6.exists() else ""
+    check("an image result reaches the packet as [image returned]", "[image returned]" in pk6t, (p.stderr or pk6t)[-300:])
+    head = pk6t.split("# EARLIER STEPS")[0]
+    check("...and the declared Given/Find lines head the packet, from the handoff file and the session's text",
+          "# WHAT THE SESSION DECLARED" in head and "Given: the hold of programme P" in head
+          and "Find: a regulator that differs before treatment" in head, head[-500:])
+    pk7 = td / "plain_packet.txt"
+    subprocess.run([sys.executable, str(HERE / "checkpoint_reader.py"), "PLAINSESS", str(t), "10", "0"],
+                   capture_output=True, text=True, env={**os.environ, **base_env, "CHECKPOINT_DRY": str(pk7)})
+    check("...and a session that declared nothing gets no such section",
+          pk7.exists() and "WHAT THE SESSION DECLARED" not in pk7.read_text())
+
+    # two notes per checkpoint, chosen by the hook
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cp_mod", HERE / "checkpoint.py"); cp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp_mod)
+    notes = [{"kind": "method"}, {"kind": "depth"}, {"kind": "salience"}, {"kind": "overreach"}]
+    check("pick(): best widening note by priority plus the first check",
+          cp_mod.pick(notes, ["circling", "salience", "depth"]) == [0, 2], str(cp_mod.pick(notes, ["circling", "salience", "depth"])))
+    check("...the first note alone when no widening kinds are set", cp_mod.pick(notes, []) == [0])
+    check("...one note when every note is a check", cp_mod.pick([{"kind": "method"}, {"kind": "statistic"}], ["depth"]) == [0])
+    t8 = td / "widen.jsonl"; transcript(t8, 10)
+    wenv = {"CHECKPOINT_WIDEN": "circling,salience,depth", "CHECKPOINT_DRY": str(td / "widen_packet.txt")}
+    wb = {**base, "session_id": "WIDESESS", "transcript_path": str(t8)}
+    run(wb, env=wenv)
+    (state / "WIDESESS.cp010.json").write_text(json.dumps({"structured_output": {"notes": [
+        {"kind": "method", "calls": [3], "note": "CHECK NOTE ONE"}, {"kind": "depth", "calls": [5], "note": "DEPTH NOTE"},
+        {"kind": "overreach", "calls": [6], "note": "CHECK NOTE TWO"}]}}))
+    out = run(wb, env=wenv)
+    check("with CHECKPOINT_WIDEN, the depth note and the first check are handed over together",
+          "DEPTH NOTE" in out and "CHECK NOTE ONE" in out and "CHECK NOTE TWO" not in out, out[:300])
+    check("...and never twice", "NOTE" not in run(wb, env=wenv))
+    append_calls(t8, 10, 10)
+    pk8 = packet_after(wb, wenv)
+    notes_part = pk8.split("# YOUR NOTES AT EARLIER CHECKPOINTS")[-1]
+    check("...and the next packet marks those two DELIVERED and the third NOT DELIVERED",
+          "[method] DELIVERED: CHECK NOTE ONE" in notes_part and "[depth] DELIVERED: DEPTH NOTE" in notes_part
+          and "[overreach] NOT DELIVERED: CHECK NOTE TWO" in notes_part, notes_part[:400])
+
+    # a long Bash result: cut at the default, whole with CHECKPOINT_RUN_CHARS
+    t9 = td / "long_result.jsonl"; transcript(t9, 9)
+    with open(t9, "a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "big", "name": "Bash", "input": {"command": "python3 rank.py"}}]}}) + "\n")
+        f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "big",
+            "content": "ROW " * 2000 + "MIDDLE_ROW_42 " + "ROW " * 500}]}}) + "\n")
+    for name, extra in (("cut", {}), ("whole", {"CHECKPOINT_RUN_CHARS": "12000"})):
+        pk9 = td / f"long_{name}.txt"
+        subprocess.run([sys.executable, str(HERE / "checkpoint_reader.py"), "LONGSESS", str(t9), "10", "0"],
+                       capture_output=True, text=True, env={**os.environ, **base_env, "CHECKPOINT_DRY": str(pk9), **extra})
+        seen = pk9.exists() and "MIDDLE_ROW_42" in pk9.read_text()
+        check(f"a 10,000-character Bash result: middle {'cut at the default' if name == 'cut' else 'kept with CHECKPOINT_RUN_CHARS=12000'}",
+              seen == (name == "whole"))
+
+    # the reader's own run: a refused check is asked once (the same packet is refused again, and each refusal is billed);
+    # the look questions and --settings appear only when they are set
+    fake = td / "fakebin"; fake.mkdir()
+    (fake / "claude").write_text(f"""#!{sys.executable}
+import json, os, sys
+open(os.environ["FAKE_CLAUDE_LOG"], "a").write(json.dumps(sys.argv[1:]) + "\\n")
+print(json.dumps({{"is_error": True, "stop_reason": "refusal", "result": "flagged"}}))
+""")
+    (fake / "claude").chmod(0o755)
+    CHOICE = ("CHECKPOINT_READER", "CHECKPOINT_MODEL", "CHECKPOINT_EFFORT", "CHECKPOINT_CADENCE", "CHECKPOINT_LOOK", "CHECKPOINT_SETTINGS", "CHECKPOINT_BRIEF")
+    clean = {k: v for k, v in {**os.environ, **base_env}.items() if k not in CHOICE + ("CHECKPOINT_DRY",)}
+    for name, extra in (("defaults", {}), ("set", {"CHECKPOINT_LOOK": "one,two", "CHECKPOINT_SETTINGS": '{"switchModelsOnFlag": true}'})):
+        log_ = td / f"claude_calls_{name}.txt"
+        subprocess.run([sys.executable, str(HERE / "checkpoint_reader.py"), f"REFUSED{name}", str(t9), "10", "0"], capture_output=True,
+                       text=True, env={**clean, "PATH": f"{fake}:{os.environ['PATH']}", "FAKE_CLAUDE_LOG": str(log_), **extra})
+        calls_ = [json.loads(l) for l in log_.read_text().splitlines()] if log_.exists() else []
+        sch = json.loads(calls_[0][calls_[0].index("--json-schema") + 1]) if calls_ else {}
+        want = name == "set"
+        check(f"a refused check is asked once ({name})", len(calls_) == 1, str(len(calls_)))
+        check(f"look questions and --settings {'sent when set' if want else 'absent by default'}",
+              bool(calls_) and ("--settings" in calls_[0]) == want and ((sch.get("properties") or {}).get("look", {}).get("required") == ["one", "two"]) == want
+              and ("look" in sch.get("required", [])) == want, str(sch)[:200])
+
+    # the two readers: each sets its model, effort, spacing and questions; your own setting beats it; the brief's look part goes
+    # only to a reader that is asked the look questions
+    def asked(name, n_calls, extra=None, args=()):
+        """The model call the hook makes for a session of n_calls, or None when it launches nothing."""
+        log_, tr = td / f"choice_{name}.txt", td / f"choice_{name}.jsonl"; transcript(tr, n_calls)
+        subprocess.run([sys.executable, str(HERE / "checkpoint.py"), *args], input=json.dumps({**base, "session_id": f"CHOICE{name}", "transcript_path": str(tr)}),
+                       capture_output=True, text=True, env={**clean, "PATH": f"{fake}:{os.environ['PATH']}", "FAKE_CLAUDE_LOG": str(log_), **(extra or {})})
+        if "launch" not in log(f"CHOICE{name}"):
+            return None
+        wait_for(log_, 15); time.sleep(0.2)
+        a = json.loads(log_.read_text().splitlines()[0]); g = lambda k: a[a.index(k) + 1] if k in a else None
+        return {"model": g("--model"), "effort": g("--effort"), "settings": g("--settings"), "brief": g("--system-prompt"),
+                "look": (json.loads(g("--json-schema"))["properties"].get("look") or {}).get("required")}
+
+    h, s = asked("haiku", 10), asked("sonnet", 15, args=("--reader", "sonnet"))
+    check("the default reader is Haiku 5.5 at high effort, every 10 calls",
+          h and (h["model"], h["effort"], h["settings"], h["look"]) == ("claude-haiku-5-5", "high", None, None), str(h)[:200])
+    check("--reader sonnet is Sonnet 5.6 at low effort with its two questions and model switching",
+          s and (s["model"], s["effort"], s["look"], json.loads(s["settings"] or "{}")) == ("claude-sonnet-5-6", "low", ["broken", "moved_past"], {"switchModelsOnFlag": True}), str(s)[:200])
+    check("...every 15 calls, not 10", asked("sonnet10", 10, args=("--reader", "sonnet")) is None)
+    check("the brief's look part reaches Sonnet and not Haiku, and no marker is left in either",
+          h and s and "**moved_past**" in s["brief"] and "moved_past" not in h["brief"] and "<!--" not in h["brief"] + s["brief"])
+    v = asked("env", 15, extra={"CHECKPOINT_READER": "sonnet", "CHECKPOINT_EFFORT": "medium"}, args=("--reader", "haiku"))
+    check("CHECKPOINT_READER beats --reader, and a setting of your own beats the reader's", v and (v["model"], v["effort"]) == ("claude-sonnet-5-6", "medium"), str(v)[:200])
+    u = asked("typo", 10, args=("--reader", "sonet"))
+    check("an unknown reader falls back to Haiku", u and u["model"] == "claude-haiku-5-5", str(u)[:200])
 
     check("no per-session reader log is created", not list(state.glob("*.reader.log")))
     check("no temporary files are left behind", not list(state.glob(".*.tmp")), str(list(state.glob(".*"))))
