@@ -35,8 +35,9 @@ every note against the session's log (one checkpoint could not be graded):
 - **`haiku`** is close to free, but most of its notes in this test were wrong, already handled or trivial.
 - **`sonnet` misses more broken steps.** In a separate test on 16 audited runs, with a longer brief, it flagged 15 of 92 failed
   or degenerate steps against 31 for `haiku`. More often than not it had noticed the failure and sent nothing.
-- **Sonnet 5.6's safeguards flag some harmless checks**, mostly on biology-related work: about 3% in our test, but most checks of
-  a few sessions. The `sonnet` reader lets Claude Code answer those with another model, for the reader's own run only.
+- **Sonnet 5.6's safeguards flag some harmless checks**, mostly on biology-related work: 3% to 7% of
+  checks in our tests (4 of the 60 above), and most checks of a few sessions. The `sonnet` reader lets Claude Code answer
+  those with another model, for the reader's own run only; the table counts those answers as `sonnet`'s.
 
 Longer sessions cost more per check, and Haiku 5.5 costs five times more per token once a check passes 100,000 tokens.
 
